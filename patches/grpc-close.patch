@@ -1,0 +1,64 @@
+diff --git a/transport/internet/grpc/dial.go b/transport/internet/grpc/dial.go
+index 941c57f..793e4c0 100644
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -74,22 +74,27 @@ func (d *dialer) dialgRPC(ctx context.Context, dest net.Destination) (net.Conn,
+ 		return nil, errors.New("Cannot dial gRPC").Base(err)
+ 	}
+ 	client := encoding.NewGRPCServiceClient(conn)
++	// A stream can outlive CloseSend. Give each connection its own cancel
++	// function so Close can stop the RPC without closing the shared client.
++	streamCtx, cancel := context.WithCancel(ctx)
+ 	if grpcSettings.MultiMode {
+ 		errors.LogDebug(ctx, "using gRPC multi mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunMultiStreamName()+"`")
+-		grpcService, err := client.(encoding.GRPCServiceClientX).TunMultiCustomName(ctx, grpcSettings.getServiceName(), grpcSettings.getTunMultiStreamName())
++		grpcService, err := client.(encoding.GRPCServiceClientX).TunMultiCustomName(streamCtx, grpcSettings.getServiceName(), grpcSettings.getTunMultiStreamName())
+ 		if err != nil {
++			cancel()
+ 			return nil, errors.New("Cannot dial gRPC").Base(err)
+ 		}
+-		return encoding.NewMultiHunkConn(grpcService, nil, nil), nil
++		return encoding.NewMultiHunkConn(grpcService, cancel, nil), nil
+ 	}
+ 
+ 	errors.LogDebug(ctx, "using gRPC tun mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunStreamName()+"`")
+-	grpcService, err := client.(encoding.GRPCServiceClientX).TunCustomName(ctx, grpcSettings.getServiceName(), grpcSettings.getTunStreamName())
++	grpcService, err := client.(encoding.GRPCServiceClientX).TunCustomName(streamCtx, grpcSettings.getServiceName(), grpcSettings.getTunStreamName())
+ 	if err != nil {
++		cancel()
+ 		return nil, errors.New("Cannot dial gRPC").Base(err)
+ 	}
+ 
+-	return encoding.NewHunkConn(grpcService, nil, nil), nil
++	return encoding.NewHunkConn(grpcService, cancel, nil), nil
+ }
+ 
+ func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*grpc.ClientConn, error) {
+diff --git a/transport/internet/grpc/encoding/hunkconn.go b/transport/internet/grpc/encoding/hunkconn.go
+index e076239..acd1c80 100644
+--- a/transport/internet/grpc/encoding/hunkconn.go
++++ b/transport/internet/grpc/encoding/hunkconn.go
+@@ -119,7 +119,9 @@ func (h *HunkReaderWriter) Write(buf []byte) (int, error) {
+ 
+ func (h *HunkReaderWriter) Close() error {
+ 	if h.cancel != nil {
++		// CloseSend would race with a concurrent SendMsg.
+ 		h.cancel()
++		return h.done.Close()
+ 	}
+ 	if sc, match := h.hc.(StreamCloser); match {
+ 		return sc.CloseSend()
+diff --git a/transport/internet/grpc/encoding/multiconn.go b/transport/internet/grpc/encoding/multiconn.go
+index 8f1dda6..382e7b0 100644
+--- a/transport/internet/grpc/encoding/multiconn.go
++++ b/transport/internet/grpc/encoding/multiconn.go
+@@ -107,7 +107,9 @@ func (h *MultiHunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 
+ func (h *MultiHunkReaderWriter) Close() error {
+ 	if h.cancel != nil {
++		// CloseSend would race with a concurrent SendMsg.
+ 		h.cancel()
++		return h.done.Close()
+ 	}
+ 	if sc, match := h.hc.(StreamCloser); match {
+ 		return sc.CloseSend()

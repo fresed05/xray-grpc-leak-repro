@@ -1,0 +1,86 @@
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index 6008437..61bc9b0 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -517,10 +517,24 @@ func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool
+ 		}
+ 		paddingLen = int32(l.Int64())
+ 	}
+-	if paddingLen > buf.Size-21-contentLen {
+-		paddingLen = buf.Size - 21 - contentLen
++	headerLen := int32(5)
++	if userUUID != nil {
++		headerLen += int32(len(*userUUID))
++	}
++	if paddingLen > buf.Size-headerLen-contentLen {
++		paddingLen = buf.Size - headerLen - contentLen
++	}
++	if paddingLen < 0 {
++		errors.LogDebug(ctx, "XtlsPadding negative paddingLen clamped ", contentLen, " ", paddingLen, " ", command)
++		paddingLen = 0
++	}
++	totalLen := headerLen + contentLen + paddingLen
++	var newbuffer *buf.Buffer
++	if totalLen > buf.Size {
++		newbuffer = buf.NewWithSize(totalLen)
++	} else {
++		newbuffer = buf.New()
+ 	}
+-	newbuffer := buf.New()
+ 	if userUUID != nil {
+ 		newbuffer.Write(*userUUID)
+ 		*userUUID = nil
+diff --git a/proxy/xtls_padding_custom_test.go b/proxy/xtls_padding_custom_test.go
+new file mode 100644
+index 0000000..63c3e0e
+--- /dev/null
++++ b/proxy/xtls_padding_custom_test.go
+@@ -0,0 +1,48 @@
++package proxy
++
++import (
++	"bytes"
++	"context"
++	"encoding/binary"
++	"fmt"
++	"testing"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++// Large TLS records must retain their payload even when the framing header
++// pushes the output past the regular buffer capacity.
++func TestCustomXtlsPaddingPreservesBoundaryPayloads(t *testing.T) {
++	for _, size := range []int{0, 256, buf.Size - 21, buf.Size - 20, buf.Size - 5, buf.Size, buf.Size + 1, 2 * buf.Size} {
++		for _, withUUID := range []bool{false, true} {
++			for _, longPadding := range []bool{false, true} {
++				t.Run(fmt.Sprintf("size=%d/uuid=%t/long=%t", size, withUUID, longPadding), func(t *testing.T) {
++					payload := bytes.Repeat([]byte{0xab}, size)
++					id := bytes.Repeat([]byte{0x7e}, 16)
++					var idPtr *[]byte
++					if withUUID {
++						idPtr = &id
++					}
++					out := XtlsPadding(buf.FromBytes(payload), 1, idPtr, longPadding, context.Background(), []uint32{900, 500, 900, 256})
++					defer out.Release()
++					data := out.Bytes()
++					header := 0
++					if withUUID {
++						if !bytes.Equal(data[:16], bytes.Repeat([]byte{0x7e}, 16)) || id != nil {
++							t.Fatal("UUID framing or one-shot consumption changed")
++						}
++						header = 16
++					}
++					if data[header] != 1 || int(binary.BigEndian.Uint16(data[header+1:header+3])) != size {
++						t.Fatal("command or content length changed")
++					}
++					padding := int(binary.BigEndian.Uint16(data[header+3 : header+5]))
++					header += 5
++					if len(data) != header+size+padding || !bytes.Equal(data[header:header+size], payload) {
++						t.Fatal("truncated payload or invalid padding length")
++					}
++				})
++			}
++		}
++	}
++}

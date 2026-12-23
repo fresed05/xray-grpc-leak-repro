@@ -1,0 +1,141 @@
+diff --git a/common/mux/mutex_writer_test.go b/common/mux/mutex_writer_test.go
+new file mode 100644
+index 0000000..8cb067f
+--- /dev/null
++++ b/common/mux/mutex_writer_test.go
+@@ -0,0 +1,116 @@
++package mux
++
++import (
++	"context"
++	"io"
++	"runtime"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/proxy"
++	"github.com/xtls/xray-core/transport"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/pipe"
++)
++
++func TestMutexWriterInterruptAndClose(t *testing.T) {
++	pr, pw := pipe.New(pipe.WithSizeLimit(buf.Size))
++	mw := &MutexWriter{Writer: pw}
++
++	if _, ok := interface{}(mw).(common.Interruptible); !ok {
++		t.Fatal("MutexWriter must implement common.Interruptible")
++	}
++	if _, ok := interface{}(mw).(common.Closable); !ok {
++		t.Fatal("MutexWriter must implement common.Closable")
++	}
++
++	readDone := make(chan error, 1)
++	go func() {
++		_, err := pr.ReadMultiBuffer()
++		readDone <- err
++	}()
++
++	// Hold mutex to prove Interrupt() does not deadlock when WriteMultiBuffer is blocked.
++	mw.Lock()
++	common.Interrupt(mw)
++	mw.Unlock()
++
++	select {
++	case err := <-readDone:
++		if err != io.ErrClosedPipe {
++			t.Fatalf("expected io.ErrClosedPipe, got %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("timed out waiting for reader to be interrupted")
++	}
++
++	pr2, pw2 := pipe.New(pipe.WithSizeLimit(buf.Size))
++	mw2 := &MutexWriter{Writer: pw2}
++	if err := common.Close(mw2); err != nil {
++		t.Fatalf("Close returned error: %v", err)
++	}
++	if _, err := pr2.ReadMultiBuffer(); err != io.EOF {
++		t.Fatalf("expected io.EOF after Close, got %v", err)
++	}
++}
++
++type blockingOutbound struct {
++	started atomic.Int32
++	exited  atomic.Int32
++}
++
++func (b *blockingOutbound) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
++	b.started.Add(1)
++	defer b.exited.Add(1)
++	for {
++		_, err := link.Reader.ReadMultiBuffer()
++		if err != nil {
++			return err
++		}
++	}
++}
++
++var _ proxy.Outbound = (*blockingOutbound)(nil)
++
++func TestClientWorkerCloseInterruptsOutboundReader(t *testing.T) {
++	before := runtime.NumGoroutine()
++	out := &blockingOutbound{}
++	factory := &DialingWorkerFactory{
++		Proxy: out,
++		Strategy: ClientStrategy{
++			MaxConcurrency: 8,
++		},
++	}
++
++	const n = 20
++	for i := 0; i < n; i++ {
++		w, err := factory.Create()
++		if err != nil {
++			t.Fatalf("Create(%d) failed: %v", i, err)
++		}
++		if err := w.Close(); err != nil {
++			t.Fatalf("Close(%d) failed: %v", i, err)
++		}
++		<-w.WaitClosed()
++	}
++
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		if out.exited.Load() == n {
++			break
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	if got := out.exited.Load(); got != n {
++		t.Fatalf("expected %d outbound Process goroutines to exit, got %d (started=%d)", n, got, out.started.Load())
++	}
++
++	time.Sleep(50 * time.Millisecond)
++	after := runtime.NumGoroutine()
++	if after > before+5 {
++		t.Fatalf("goroutines leaked: before=%d after=%d", before, after)
++	}
++}
+diff --git a/common/mux/writer.go b/common/mux/writer.go
+index ac5ec6c..c5d3687 100644
+--- a/common/mux/writer.go
++++ b/common/mux/writer.go
+@@ -22,6 +22,14 @@ func (w *MutexWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 	return w.Writer.WriteMultiBuffer(mb)
+ }
+ 
++func (w *MutexWriter) Interrupt() {
++	common.Interrupt(w.Writer)
++}
++
++func (w *MutexWriter) Close() error {
++	return common.Close(w.Writer)
++}
++
+ type Writer struct {
+ 	dest         net.Destination
+ 	writer       buf.Writer

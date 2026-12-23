@@ -1,0 +1,193 @@
+diff --git a/transport/internet/grpc/dial.go b/transport/internet/grpc/dial.go
+index bb65041..e80c55a 100644
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -56,22 +56,27 @@ func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *interne
+ 		return nil, errors.New("Cannot dial gRPC").Base(err)
+ 	}
+ 	client := encoding.NewGRPCServiceClient(conn)
++	// Close must release just this RPC even if the caller's context and
++	// the shared ClientConn outlive it. CloseSend alone is only a half-close.
++	streamCtx, cancel := context.WithCancel(ctx)
+ 	if grpcSettings.MultiMode {
+ 		errors.LogDebug(ctx, "using gRPC multi mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunMultiStreamName()+"`")
+-		grpcService, err := client.(encoding.GRPCServiceClientX).TunMultiCustomName(ctx, grpcSettings.getServiceName(), grpcSettings.getTunMultiStreamName())
++		grpcService, err := client.(encoding.GRPCServiceClientX).TunMultiCustomName(streamCtx, grpcSettings.getServiceName(), grpcSettings.getTunMultiStreamName())
+ 		if err != nil {
++			cancel()
+ 			return nil, errors.New("Cannot dial gRPC").Base(err)
+ 		}
+-		return encoding.NewMultiHunkConn(grpcService, nil, nil), nil
++		return encoding.NewMultiHunkConn(grpcService, cancel, nil), nil
+ 	}
+ 
+ 	errors.LogDebug(ctx, "using gRPC tun mode service name: `"+grpcSettings.getServiceName()+"` stream name: `"+grpcSettings.getTunStreamName()+"`")
+-	grpcService, err := client.(encoding.GRPCServiceClientX).TunCustomName(ctx, grpcSettings.getServiceName(), grpcSettings.getTunStreamName())
++	grpcService, err := client.(encoding.GRPCServiceClientX).TunCustomName(streamCtx, grpcSettings.getServiceName(), grpcSettings.getTunStreamName())
+ 	if err != nil {
++		cancel()
+ 		return nil, errors.New("Cannot dial gRPC").Base(err)
+ 	}
+ 
+-	return encoding.NewHunkConn(grpcService, nil, nil), nil
++	return encoding.NewHunkConn(grpcService, cancel, nil), nil
+ }
+ 
+ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (*grpc.ClientConn, error) {
+diff --git a/transport/internet/grpc/encoding/hunkconn.go b/transport/internet/grpc/encoding/hunkconn.go
+index 18262fb..e98d961 100644
+--- a/transport/internet/grpc/encoding/hunkconn.go
++++ b/transport/internet/grpc/encoding/hunkconn.go
+@@ -119,7 +119,10 @@ func (h *HunkReaderWriter) Write(buf []byte) (int, error) {
+ 
+ func (h *HunkReaderWriter) Close() error {
+ 	if h.cancel != nil {
++		// CloseSend must not run concurrently with SendMsg. The per-stream
++		// cancel already terminates both directions and is safe to repeat.
+ 		h.cancel()
++		return h.done.Close()
+ 	}
+ 	if sc, match := h.hc.(StreamCloser); match {
+ 		return sc.CloseSend()
+diff --git a/transport/internet/grpc/encoding/multiconn.go b/transport/internet/grpc/encoding/multiconn.go
+index 5a51c92..59acadd 100644
+--- a/transport/internet/grpc/encoding/multiconn.go
++++ b/transport/internet/grpc/encoding/multiconn.go
+@@ -111,7 +111,10 @@ func (h *MultiHunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+ 
+ func (h *MultiHunkReaderWriter) Close() error {
+ 	if h.cancel != nil {
++		// CloseSend must not run concurrently with SendMsg. The per-stream
++		// cancel already terminates both directions and is safe to repeat.
+ 		h.cancel()
++		return h.done.Close()
+ 	}
+ 	if sc, match := h.hc.(StreamCloser); match {
+ 		return sc.CloseSend()
+diff --git a/transport/internet/grpc/stream_lifetime_test.go b/transport/internet/grpc/stream_lifetime_test.go
+new file mode 100644
+index 0000000..aa71a2c
+--- /dev/null
++++ b/transport/internet/grpc/stream_lifetime_test.go
+@@ -0,0 +1,121 @@
++package grpc
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/grpc/encoding"
++	g "google.golang.org/grpc"
++)
++
++// A server can keep sending even after observing the client's half-close.
++// A full net.Conn.Close must still release that single stream, not its peers.
++type lifetimeServer struct {
++	encoding.UnimplementedGRPCServiceServer
++	finished chan struct{}
++}
++
++func echoUntilCancel[T any](stream g.BidiStreamingServer[T, T], finished chan struct{}) error {
++	defer func() { finished <- struct{}{} }()
++	for {
++		msg, err := stream.Recv()
++		if err == io.EOF {
++			<-stream.Context().Done()
++			return stream.Context().Err()
++		}
++		if err != nil {
++			return err
++		}
++		if err := stream.Send(msg); err != nil {
++			return err
++		}
++	}
++}
++func (s *lifetimeServer) Tun(stream encoding.GRPCService_TunServer) error {
++	return echoUntilCancel(stream, s.finished)
++}
++func (s *lifetimeServer) TunMulti(stream encoding.GRPCService_TunMultiServer) error {
++	return echoUntilCancel(stream, s.finished)
++}
++
++func lifetimeSetup(t *testing.T, multi bool, impl encoding.GRPCServiceServer) (context.Context, xnet.Destination, *internet.MemoryStreamConfig) {
++	t.Helper()
++	lis, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := g.NewServer()
++	encoding.RegisterGRPCServiceServerX(srv, impl, "lifetime", "Tun", "TunMulti")
++	go srv.Serve(lis)
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	dest := xnet.DestinationFromAddr(lis.Addr())
++	cfg := &internet.MemoryStreamConfig{ProtocolName: "grpc", ProtocolSettings: &Config{ServiceName: "lifetime", MultiMode: multi}}
++	t.Cleanup(func() {
++		cancel()
++		globalDialerAccess.Lock()
++		key := dialerConf{dest, cfg}
++		cc := globalDialerMap[key]
++		delete(globalDialerMap, key)
++		globalDialerAccess.Unlock()
++		if cc != nil {
++			_ = cc.Close()
++		}
++		srv.Stop()
++	})
++	return ctx, dest, cfg
++}
++
++func lifetimeRoundTrip(t *testing.T, c net.Conn, data string) {
++	t.Helper()
++	if _, err := io.WriteString(c, data); err != nil {
++		t.Fatal(err)
++	}
++	got := make([]byte, len(data))
++	if _, err := io.ReadFull(c, got); err != nil {
++		t.Fatal(err)
++	}
++	if string(got) != data {
++		t.Fatalf("received %q instead of %q", got, data)
++	}
++}
++
++func TestGRPCStreamLifetime(t *testing.T) {
++	for _, multi := range []bool{false, true} {
++		t.Run(fmt.Sprintf("multi=%t", multi), func(t *testing.T) {
++			s := &lifetimeServer{finished: make(chan struct{}, 2)}
++			ctx, dest, cfg := lifetimeSetup(t, multi, s)
++			first, err := dialgRPC(ctx, dest, cfg)
++			if err != nil {
++				t.Fatal(err)
++			}
++			peer, err := dialgRPC(ctx, dest, cfg)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer peer.Close()
++			lifetimeRoundTrip(t, first, "first")
++			lifetimeRoundTrip(t, peer, "second")
++			if err := first.Close(); err != nil {
++				t.Fatal(err)
++			}
++			if err := first.Close(); err != nil {
++				t.Fatal(err)
++			}
++			select {
++			case <-s.finished:
++			case <-time.After(1500 * time.Millisecond):
++				t.Fatal("net.Conn.Close left the stream running until parent cancellation")
++			}
++			if ctx.Err() != nil {
++				t.Fatal("parent canceled")
++			}
++			lifetimeRoundTrip(t, peer, "still alive")
++		})
++	}
++}

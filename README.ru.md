@@ -41,4 +41,11 @@ Linux/amd64, Go 1.27.3, `GOMAXPROCS=3`, grpc-go v1.86.0, TLS. Каждый пр�
 
 `./run.sh archive` проверяет три [отдельных патча](archive/) к [v26.11.9](https://github.com/XTLS/Xray-core/tree/676eaf66f8f05d4d558ee7a74b4736623d3feeb9): отмену gRPC-потока, передачу `Close` и `Interrupt` через `MutexWriter` и расчёт размера буфера в `XtlsPadding`. В каждом патче есть тесты. Последние две правки в замерах выше не участвовали. Старого пути `common/mux` в v26.12.22 уже нет.
 
+## Upstream и контекст
+
+- Баг-репорт: [XTLS/Xray-core#7746](https://github.com/XTLS/Xray-core/issues/7746)
+- Pull Request: [XTLS/Xray-core#7747](https://github.com/XTLS/Xray-core/pull/7747)
+
+Этот патч вырос из эксплуатации собственной Xray-инфраструктуры: 84 страны, 147 серверов, VLESS Reality / XHTTP / gRPC / WebSocket, 3 российских входа и умный роутинг. Попробовать, как это работает на практике (3 дня бесплатно): [@fresedvpn_bot](https://t.me/fresedvpn_bot?start=src_gh_repro). Связь — [@fresed1](https://t.me/fresed1).
+
 [Mozilla Public License 2.0](LICENSE). Патчи к [XTLS/Xray-core](https://github.com/XTLS/Xray-core).

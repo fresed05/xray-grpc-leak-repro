@@ -41,4 +41,11 @@ These are heap deltas for this workload, not process RSS or a capacity estimate.
 
 `./run.sh archive` checks three separate [historical patches](archive/) on [v26.11.9](https://github.com/XTLS/Xray-core/tree/676eaf66f8f05d4d558ee7a74b4736623d3feeb9): gRPC stream cancellation, `MutexWriter` close/interrupt forwarding and `XtlsPadding` buffer sizing. Each includes its own tests. The last two play no part in the measurements above. The old mux path no longer exists in v26.12.22.
 
+## Upstream & context
+
+- Bug report: [XTLS/Xray-core#7746](https://github.com/XTLS/Xray-core/issues/7746)
+- Pull request: [XTLS/Xray-core#7747](https://github.com/XTLS/Xray-core/pull/7747)
+
+This fix came out of running our own multi-region Xray infrastructure (84 locations, 147 active servers, VLESS Reality / XHTTP / gRPC / WebSocket). To test the production setup (3-day free trial): [@fresedvpn_bot](https://t.me/fresedvpn_bot?start=src_gh_repro).
+
 [Mozilla Public License 2.0](LICENSE). Patches are based on [XTLS/Xray-core](https://github.com/XTLS/Xray-core).
